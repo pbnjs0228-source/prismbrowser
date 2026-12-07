@@ -1,0 +1,119 @@
+name: Prism release builder
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version (e.g. 2.7.1)'
+        required: true
+        type: string
+      preview:
+        description: 'Mark the draft as a pre-release'
+        type: boolean
+        default: true
+      draft_release:
+        description: 'Create draft release after successful build'
+        type: boolean
+        default: true
+permissions:
+  contents: read
+concurrency:
+  group: prism-release
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 35
+    outputs:
+      tag: ${{ steps.source.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate version and extract source
+        id: source
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+          PREVIEW: ${{ inputs.preview }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:VERSION -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a three-part numeric version.' }
+          $zip = "source/Prism-$env:VERSION.zip"
+          if (!(Test-Path -LiteralPath $zip)) { throw "Upload $zip to this branch first." }
+          Expand-Archive -LiteralPath $zip -DestinationPath work
+          $actual = ([xml](Get-Content -Raw -LiteralPath work/src/Prism.csproj)).Project.PropertyGroup.Version
+          if ($actual -ne $env:VERSION) { throw "Source version mismatch: $actual" }
+          $tag = $env:VERSION
+          if ($env:PREVIEW -eq 'true') { $tag += '-rc' }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Install Inno Setup if needed
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc) -and !(Get-Command ISCC.exe -ErrorAction SilentlyContinue)) {
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Check bundled JavaScript syntax
+        shell: pwsh
+        run: |
+          Get-ChildItem work/src/ui -Filter *.js | ForEach-Object {
+            node --check $_.FullName
+            if ($LASTEXITCODE -ne 0) { throw "Invalid JavaScript: $($_.Name)" }
+          }
+          node work/tests/runner.test.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build ARM64 and x64 installer
+        working-directory: work
+        shell: cmd
+        run: Build-Installer.cmd
+      - name: Verify installer and checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $file = 'work/dist/PrismSetup.exe'
+          $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ((Get-Content -Raw work/dist/PrismSetup.sha256).Trim() -ne "$hash  PrismSetup.exe") { throw 'Checksum mismatch' }
+          if ((Get-Item $file).Length -lt 1MB) { throw 'Installer is unexpectedly small' }
+          if (!(Test-Path work/RELEASE-NOTES.md)) { throw 'Missing release notes' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PrismSetup
+          path: |
+            work/dist/PrismSetup.exe
+            work/dist/PrismSetup.sha256
+            work/RELEASE-NOTES.md
+          if-no-files-found: error
+  draft:
+    if: inputs.draft_release && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: PrismSetup
+          path: out
+      - name: Prepare draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+          PREVIEW: ${{ inputs.preview }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "A release already exists. Refusing to overwrite it."
+            exit 1
+          fi
+          if git ls-remote --exit-code --tags "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$TAG" >/dev/null 2>&1; then
+            echo "Tag already exists. Refusing to reuse it."
+            exit 1
+          fi
+          args=()
+          if [[ "$PREVIEW" == true ]]; then args+=(--prerelease); fi
+          gh release create "$TAG" out/dist/PrismSetup.exe out/dist/PrismSetup.sha256 \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft \
+            --title "Prism $TAG" --notes-file out/RELEASE-NOTES.md "${args[@]}"
