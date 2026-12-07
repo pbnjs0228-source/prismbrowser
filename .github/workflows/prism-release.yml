@@ -36,8 +36,13 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           if ($env:VERSION -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a three-part numeric version.' }
-          $zip = "source/Prism-$env:VERSION.zip"
-          if (!(Test-Path -LiteralPath $zip)) { throw "Upload $zip to this branch first." }
+          $name = "Prism-$env:VERSION.zip"
+          $zip = "source/$name"
+          if (!(Test-Path -LiteralPath $zip -PathType Leaf)) { $zip = $name }
+          if (!(Test-Path -LiteralPath $zip -PathType Leaf)) {
+            throw "Missing $name. Upload the original ZIP (without extracting it) to the repository root or source/ on the selected branch, commit it, and start a NEW workflow run."
+          }
+          Write-Host "Building from $zip"
           Expand-Archive -LiteralPath $zip -DestinationPath work
           $actual = ([xml](Get-Content -Raw -LiteralPath work/src/Prism.csproj)).Project.PropertyGroup.Version
           if ($actual -ne $env:VERSION) { throw "Source version mismatch: $actual" }
